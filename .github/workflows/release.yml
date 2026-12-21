@@ -1,0 +1,71 @@
+name: Release
+
+# Builds the download from this source and publishes it as release v<version>, with the
+# version taken from Cargo.toml. Start it by hand from the Actions tab.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  RUST: 1.100.1-x86_64-pc-windows-gnu
+  ENGINE: https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz
+  ENGINE_SHA256: d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f
+  MODEL: https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q4_K_M.gguf
+  MODEL_SHA256: 96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81
+  CLIP: https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/d99838e261282b5198596c33d7a106ca66230ff0/tests/audio/en_us-1671__row_000110.wav
+  CLIP_SHA256: 5463a41f2bee3e2283d053153f07f411d9c81f6c80528781a53027400e180afb
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build and test
+        run: |
+          rustup toolchain install $env:RUST --profile minimal --no-self-update
+          cargo "+$env:RUST" test --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+          cargo "+$env:RUST" build --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Fetch the engine and the model
+        run: |
+          function Get-Checked($url, $file, $sha256) {
+            curl.exe -sSfL --retry 5 -o $file $url
+            if ($LASTEXITCODE) { throw "could not download $url" }
+            $found = (Get-FileHash $file).Hash
+            if ($found -ne $sha256) { throw "$file has SHA-256 $found, expected $sha256" }
+          }
+          mkdir Dictate/engine, Dictate/licenses, work | Out-Null
+          Get-Checked $env:ENGINE work/engine.tar.gz $env:ENGINE_SHA256
+          Get-Checked $env:MODEL Dictate/model.gguf $env:MODEL_SHA256
+          Get-Checked $env:CLIP work/clip.wav $env:CLIP_SHA256
+          tar -xzf work/engine.tar.gz -C work
+          Copy-Item work/transcribe-native-windows-x86_64-cpu-vulkan/* Dictate/engine -Recurse -Exclude contract.json
+          Copy-Item target/release/dictate.exe, README.md, LICENSE, THIRD-PARTY.md Dictate
+          Copy-Item licenses/* Dictate/licenses
+
+      - name: Try it on this machine, which has no graphics card
+        run: |
+          $said = & Dictate/dictate.exe --replay work/clip.wav | Out-String
+          $said
+          if ($said -notmatch 'final' -or $said -notmatch 'Congress began funding') { exit 1 }
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Select-String Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $zip = "Dictate-$version-windows-x64.zip"
+          7z a -tzip -mx=5 $zip Dictate | Out-Null
+          if ($LASTEXITCODE) { exit 1 }
+          $hash = (Get-FileHash $zip).Hash.ToLower()
+          "Download **$zip**, unpack it and run ``dictate.exe``. The [README]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY#install) has the details.`n`nSHA-256: ``$hash``" | Out-File notes.md
+          gh release create "v$version" $zip --target $env:GITHUB_SHA --title "Dictate $version" --notes-file notes.md
+          if ($LASTEXITCODE) { exit 1 }
