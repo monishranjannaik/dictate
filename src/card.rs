@@ -1,5 +1,5 @@
-//! Draws the preview card: a hairline waveform that streams away from a red
-//! "now" needle, and words that arrive grey and blurred and set into solid black.
+//! Draws the preview card: a hairline waveform that streams to the left, blurred
+//! where it starts and ends, and words that arrive blurred and set into solid black.
 //!
 //! Each word is drawn by Windows once, at four times its size, and kept as a
 //! small mask. A frame of animation then only blends masks, which is cheap.
@@ -22,7 +22,7 @@ const LINE_HEIGHT: f32 = 17.0;
 const PAD_X: f32 = 11.0;
 const PAD_Y: f32 = 7.0;
 const RADIUS: f32 = 13.0;
-/// Between the needle and the first letter.
+/// Between the waveform and the first letter.
 const GAP: f32 = 9.0;
 /// Room around the card for its shadow.
 const MARGIN: f32 = 20.0;
@@ -33,6 +33,8 @@ const BAR_WIDTH: f32 = 1.4;
 const BAR_TIME: f32 = 0.05;
 const WAVE_HEIGHT: f32 = 15.0;
 const WAVE_WIDTH: f32 = BARS as f32 * BAR_PITCH;
+/// Bars are sharp in the middle and this blurred at both ends.
+const WAVE_BLUR: f32 = 1.9;
 /// Bars fill the space between the background noise and the loudest recent sound,
 /// both followed in decibels, so quiet and loud microphones look equally alive.
 /// The two are kept at least `RANGE_DB` apart, and noise may wobble by `NOISE_DB`.
@@ -45,7 +47,6 @@ const STAGGER: f32 = 0.06;
 const BLUR: f32 = 3.0;
 
 const INK: [f32; 3] = [7.0, 7.0, 8.0];
-const RED: [f32; 3] = [222.0, 38.0, 43.0];
 /// Drawing text at this multiple keeps small letters evenly spaced and smooth.
 const OVERSAMPLE: usize = 4;
 
@@ -240,9 +241,7 @@ impl Card {
             self.back_size = (width, height);
             self.draw_back(columns, rows, margin, width, height);
         }
-        // On a pixel boundary the thin needle stays sharp.
-        let needle = (margin + (PAD_X + WAVE_WIDTH) * s).floor() + 0.5 * (1.4 * s).round().max(1.0);
-        self.finish((margin, width, height), (needle, margin + height / 2.0));
+        self.finish(margin, width, height);
         SIZE { cx: columns as i32, cy: rows as i32 }
     }
 
@@ -269,18 +268,20 @@ impl Card {
         let s = self.scale;
         let half = BAR_WIDTH * s / 2.0;
         for (i, level) in self.bars.iter().enumerate() {
-            let age = i as f32 + self.phase;
-            let x = left + (WAVE_WIDTH - 1.0 - age * BAR_PITCH) * s;
-            // Emerges at the needle, fades towards the past.
-            let strength = age.min(1.0) * (1.0 - age / BARS as f32).clamp(0.0, 1.0).powf(0.7);
-            let reach = (WAVE_HEIGHT / 2.0 * s * level * age.min(1.0) - half).max(0.0);
-            let (top, bottom) = (middle - reach - half - 1.0, middle + reach + half + 1.0);
+            // From 0 where bars appear, on the right, to 1 where they leave.
+            let way = (i as f32 + self.phase) / BARS as f32;
+            let x = left + WAVE_WIDTH * (1.0 - way) * s;
+            let (blur, strength) = ends(way);
+            // A blur of 0.29 pixels is what smooths the edge of a sharp bar.
+            let blur = (WAVE_BLUR * s * blur).hypot(0.29);
+            let reach = (WAVE_HEIGHT / 2.0 * s * level).max(half);
+            let far = 3.0 * blur + 1.0;
+            let (top, bottom) = (middle - reach - far, middle + reach + far);
             for y in top.max(0.0) as usize..=(bottom as usize).min(self.canvas.height - 1) {
-                for px in (x - half - 1.0).max(0.0) as usize..=(x + half + 1.0) as usize {
-                    let (dx, dy) = (px as f32 + 0.5 - x, y as f32 + 0.5 - middle);
-                    let outside = dx.hypot(dy - dy.clamp(-reach, reach)) - half;
+                let down = soft_box(y as f32 + 0.5 - middle, reach, blur) * strength;
+                for px in (x - half - far).max(0.0) as usize..=((x + half + far) as usize).min(self.canvas.width - 1) {
                     let ink = &mut self.ink[y * self.canvas.width + px];
-                    *ink = ink.max(cover(outside) * strength);
+                    *ink = (*ink + down * soft_box(px as f32 + 0.5 - x, half, blur)).min(1.0);
                 }
             }
         }
@@ -362,12 +363,8 @@ impl Card {
         }
     }
 
-    /// Puts ink and needle on the card, as premultiplied pixels.
-    fn finish(&mut self, card: (f32, f32, f32), needle: (f32, f32)) {
-        let s = self.scale;
-        let (margin, width, height) = card;
-        let reach = WAVE_HEIGHT / 2.0 * s;
-        let thin = (1.4 * s).round().max(1.0) / 2.0;
+    /// Puts the ink on the card, as premultiplied pixels.
+    fn finish(&mut self, margin: f32, width: f32, height: f32) {
         let stride = self.canvas.width;
         let pixels = self.canvas.pixels();
         let span = |length: f32, most: usize| margin as usize..((margin + length).ceil() as usize).min(most);
@@ -379,16 +376,7 @@ impl Card {
                     continue;
                 }
                 let ink = self.ink[at];
-                let mut color = INK.map(|c| 255.0 + (c - 255.0) * ink);
-                let dx = x as f32 + 0.5 - needle.0;
-                if dx.abs() < 3.0 * s {
-                    // A needle with a round head, as on a dial.
-                    let dy = y as f32 + 0.5 - needle.1;
-                    let line = (dx.abs() - thin).max(dy.abs() - reach);
-                    let head = (dx * dx + (dy + reach) * (dy + reach)).sqrt() - 1.8 * s;
-                    let red = cover(line.min(head));
-                    color = std::array::from_fn(|c| color[c] + (RED[c] - color[c]) * red);
-                }
+                let color = INK.map(|c| 255.0 + (c - 255.0) * ink);
                 pixels[at] = if back.card == 1.0 {
                     0xff00_0000 | pack(color)
                 } else {
@@ -581,6 +569,19 @@ impl Drop for Canvas {
 /// How much of a pixel lies inside an edge this far away.
 fn cover(distance: f32) -> f32 {
     (0.5 - distance).clamp(0.0, 1.0)
+}
+
+/// How blurred and how strong a bar is, this far along its way from 0 to 1.
+fn ends(way: f32) -> (f32, f32) {
+    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+    let inside = way.min(1.0 - way).clamp(0.0, 0.5);
+    (1.0 - smooth((inside / 0.4).min(1.0)), smooth((inside / 0.16).min(1.0)))
+}
+
+/// A box reaching half to both sides, blurred, at a distance from its middle.
+fn soft_box(distance: f32, half: f32, blur: f32) -> f32 {
+    let below = |x: f32| 1.0 / (1.0 + (-1.702 * x / blur).exp());
+    below(distance + half) - below(distance - half)
 }
 
 /// Words, and whether each one is joined to the word before it. Chinese and
